@@ -208,6 +208,14 @@ config as the other services.`,
 		`RingpopReplicaPoints is the number of virtual nodes (replica points) per physical host
 in the consistent hash ring used by ringpop. Changing it may cause service disruption during deployment.`,
 	)
+	HistoryBalancedShardAssignment = NewGlobalBoolSetting(
+		"system.historyBalancedShardAssignment",
+		false,
+		`HistoryBalancedShardAssignment makes a history host advertise that it supports balanced shard
+assignment. When every history host in the ring advertises it, each one owns numHistoryShards/hosts
+shards, rounded up or down, instead of whatever the consistent hash ring gives it. Turning it on or off
+moves shards between hosts. It changes without a restart.`,
+	)
 	EnableParentClosePolicyWorker = NewGlobalBoolSetting(
 		"system.enableParentClosePolicyWorker",
 		true,

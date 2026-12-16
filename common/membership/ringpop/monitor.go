@@ -20,6 +20,7 @@ import (
 	"go.temporal.io/server/common/backoff"
 	"go.temporal.io/server/common/config"
 	"go.temporal.io/server/common/convert"
+	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/future"
 	"go.temporal.io/server/common/headers"
 	"go.temporal.io/server/common/log"
@@ -77,6 +78,15 @@ type monitor struct {
 	broadcastHostPortResolver func() (string, error)
 	hostID                    []byte
 	initialized               *future.FutureImpl[struct{}]
+	balancedShards            balancedShardsConfig
+	cancelBalancedShards      func()
+}
+
+// balancedShardsConfig controls whether this host sets balancedShardsKey. Enabled is nil on hosts that never
+// set it.
+type balancedShardsConfig struct {
+	numShards int32
+	enabled   dynamicconfig.TypedSubscribable[bool]
 }
 
 var _ membership.Monitor = (*monitor)(nil)
@@ -94,6 +104,7 @@ func newMonitor(
 	getJoinTime func() time.Time,
 	joinWindow time.Duration,
 	replicaPoints int,
+	balancedShards balancedShardsConfig,
 ) *monitor {
 	lifecycleCtx, lifecycleCancel := context.WithCancel(context.Background())
 	lifecycleCtx = headers.SetCallerInfo(
@@ -123,6 +134,7 @@ func newMonitor(
 		propagationTime:           propagationTime,
 		getJoinTime:               getJoinTime,
 		joinWindow:                joinWindow,
+		balancedShards:            balancedShards,
 	}
 	for service, port := range services {
 		rpo.rings[service] = newServiceResolver(service, port, rp, replicaPoints, logger)
@@ -213,6 +225,17 @@ func (rpo *monitor) Start() {
 		// time, it just spreads out the membership gossip traffic a little bit.
 		clearAfter := until + window + backoff.Jitter(2*rpo.propagationTime, 0.2)
 		time.AfterFunc(clearAfter, rpo.clearStartAt)
+	}
+
+	// Set this before the role label so peers never see us in the ring without it.
+	if rpo.balancedShards.enabled != nil {
+		enabled, cancel := rpo.balancedShards.enabled(rpo.updateBalancedShardsLabel)
+		rpo.cancelBalancedShards = cancel
+		if enabled {
+			if err = labels.Set(balancedShardsKey, strconv.Itoa(int(rpo.balancedShards.numShards))); err != nil {
+				rpo.logger.Fatal("unable to set ringpop label", tag.Error(err), tag.Key(balancedShardsKey))
+			}
+		}
 	}
 
 	if err = labels.Set(portKey, strconv.Itoa(rpo.services[rpo.serviceName])); err != nil {
@@ -447,6 +470,9 @@ func (rpo *monitor) Stop() {
 	rpo.status = common.DaemonStatusStopped
 
 	rpo.lifecycleCancel()
+	if rpo.cancelBalancedShards != nil {
+		rpo.cancelBalancedShards()
+	}
 
 	for _, ring := range rpo.rings {
 		ring.Stop()
@@ -536,6 +562,31 @@ func (rpo *monitor) SetDraining(draining bool) error {
 		return err
 	}
 	return labels.Set(drainingKey, strconv.FormatBool(draining))
+}
+
+// updateBalancedShardsLabel sets or removes balancedShardsKey on this host. It does nothing before the host
+// joins the ring or after it leaves.
+func (rpo *monitor) updateBalancedShardsLabel(enabled bool) {
+	rpo.stateLock.Lock()
+	defer rpo.stateLock.Unlock()
+	if !rpo.joined || rpo.evicted || rpo.status != common.DaemonStatusStarted {
+		return
+	}
+	labels, err := rpo.rp.Labels()
+	if err != nil {
+		rpo.logger.Error("unable to get ringpop labels", tag.Error(err))
+		return
+	}
+	if enabled {
+		err = labels.Set(balancedShardsKey, strconv.Itoa(int(rpo.balancedShards.numShards)))
+	} else {
+		_, err = labels.Remove(balancedShardsKey)
+	}
+	if err != nil {
+		rpo.logger.Error("unable to update ringpop label", tag.Error(err), tag.Key(balancedShardsKey))
+		return
+	}
+	rpo.logger.Info("Updated balanced shard assignment label", tag.NewBoolTag("enabled", enabled))
 }
 
 func (rpo *monitor) ApproximateMaxPropagationTime() time.Duration {

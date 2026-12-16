@@ -42,6 +42,7 @@ type factoryParams struct {
 	RPCConfig       *config.RPC
 	TLSFactory      encryption.TLSConfigProvider
 	DC              *dynamicconfig.Collection
+	Persistence     *config.Persistence `optional:"true"`
 }
 
 // factory provides ringpop based membership objects
@@ -54,6 +55,7 @@ type factory struct {
 	RPCConfig       *config.RPC
 	TLSFactory      encryption.TLSConfigProvider
 	DC              *dynamicconfig.Collection
+	Persistence     *config.Persistence
 
 	channel *tchannel.Channel
 	monitor *monitor
@@ -83,6 +85,7 @@ func newFactory(params factoryParams) (*factory, error) {
 		RPCConfig:       params.RPCConfig,
 		TLSFactory:      params.TLSFactory,
 		DC:              params.DC,
+		Persistence:     params.Persistence,
 	}, nil
 }
 
@@ -124,10 +127,21 @@ func (factory *factory) getMonitor() *monitor {
 			func() time.Time { return factory.getJoinTime(maxPropagationTime) },
 			factory.getJoinWindow(),
 			replicaPoints,
+			factory.getBalancedShards(),
 		)
 	})
 
 	return factory.monitor
+}
+
+func (factory *factory) getBalancedShards() balancedShardsConfig {
+	if factory.ServiceName != primitives.HistoryService || factory.Persistence == nil {
+		return balancedShardsConfig{}
+	}
+	return balancedShardsConfig{
+		numShards: factory.Persistence.NumHistoryShards,
+		enabled:   dynamicconfig.HistoryBalancedShardAssignment.Subscribe(factory.DC),
+	}
 }
 
 func (factory *factory) getJoinWindow() time.Duration {

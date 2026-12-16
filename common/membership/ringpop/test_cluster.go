@@ -158,6 +158,7 @@ func newTestCluster(
 			func() time.Time { return joinTime },
 			0,
 			100,
+			balancedShardsConfig{},
 		)
 		if i < len(evictBeforeStart) && evictBeforeStart[i] {
 			// Tests assert on the outcome (membership), not the error.
@@ -313,6 +314,7 @@ func newGatedTestMonitor(
 		func() time.Time { return time.Time{} },
 		0,
 		100,
+		balancedShardsConfig{},
 	)
 	t.Cleanup(func() {
 		m.release()

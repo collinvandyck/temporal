@@ -89,6 +89,9 @@ type (
 		// Hosts that are joining or leaving, keyed by address. Hosts in the ring but not in
 		// this map are present for all keys.
 		presence map[string]*presence
+		// shards maps shard ID minus one to the owner's address when every host opted into balanced
+		// shard assignment (see buildShardTable). It's nil otherwise.
+		shards []string
 	}
 
 	refreshMode int
@@ -187,14 +190,31 @@ func (r *serviceResolver) LookupN(key string, n int) []membership.HostInfo {
 
 func (r *serviceResolver) lookupN(key string, n int, now time.Time) ([]string, map[string]*hostInfo) {
 	rh := r.loadRingAndHosts()
-	if len(rh.presence) == 0 {
+	var include func(addr string) bool
+	if len(rh.presence) > 0 {
+		keyHash := gradualKeyHash(key)
+		include = func(addr string) bool {
+			p, ok := rh.presence[addr]
+			return !ok || p.present(keyHash, now)
+		}
+	}
+	if i, ok := shardIndex(key, len(rh.shards)); ok {
+		// The table owner comes first. The rest of the list follows the ring, so LookupN still extends
+		// Lookup. If the owner is leaving, fall back to the ring until the next refresh drops it.
+		if owner := rh.shards[i]; include == nil || include(owner) {
+			if n == 1 {
+				return []string{owner}, rh.hosts
+			}
+			rest := rh.ring.LookupNFiltered(key, n-1, func(addr string) bool {
+				return addr != owner && (include == nil || include(addr))
+			})
+			return append([]string{owner}, rest...), rh.hosts
+		}
+	}
+	if include == nil {
 		return rh.ring.LookupN(key, n), rh.hosts
 	}
-	keyHash := gradualKeyHash(key)
-	return rh.ring.LookupNFiltered(key, n, func(addr string) bool {
-		p, ok := rh.presence[addr]
-		return !ok || p.present(keyHash, now)
-	}), rh.hosts
+	return rh.ring.LookupNFiltered(key, n, include), rh.hosts
 }
 
 func (r *serviceResolver) NextLookupChange(key string, n int) time.Time {
@@ -344,6 +364,7 @@ func (r *serviceResolver) refreshLocked() (*membership.ChangedEvent, error) {
 			ring:     prev.ring,
 			hosts:    prev.hosts,
 			presence: presence,
+			shards:   prev.shards,
 		})
 		return nil, nil
 	}
@@ -351,11 +372,19 @@ func (r *serviceResolver) refreshLocked() (*membership.ChangedEvent, error) {
 	ring := newHashRing(r.replicaPoints)
 	ring.AddMembers(util.MapSlice(hosts, func(h *hostInfo) rpmembership.Member { return h })...)
 
+	numShards := balancedShardCount(hosts)
+	shards := buildShardTable(ring, numShards)
+	if prev := len(r.loadRingAndHosts().shards); prev != len(shards) {
+		r.logger.Info("Balanced shard assignment changed",
+			tag.NewInt("prev-num-shards", prev), tag.NewInt("num-shards", len(shards)))
+	}
+
 	r.lastRefreshTime = time.Now().UTC()
 	r.ringAndHosts.Store(ringAndHosts{
 		ring:     ring,
 		hosts:    newMembersMap,
 		presence: presence,
+		shards:   shards,
 	})
 
 	addrs := util.MapSlice(hosts, func(h *hostInfo) string { return h.summary() })
